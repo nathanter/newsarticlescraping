@@ -12,7 +12,7 @@ import sys
 # number of days it takes to reach a useful amount of text differs by source.
 PROJECT_ROOT = os.path.dirname(os.path.dirname(__file__))
 STREAM_FOLDERS = {
-    "hn": ("hnposts", 2),
+    "hn": ("hnposts", 3),
     "news": ("newsposts", 1),
     "substack": ("substacks", 1),
 }
@@ -40,8 +40,9 @@ def dedupBySource(articles: list[dict]) -> list[dict]:
         unique.append(article)
     return unique
 
-
-def balanceByTag(articles: list[dict], excluded: list[str] = [], quota: int = 3) -> list[dict]:
+# this is for multi tag sources. uneeded for sources like Hackernews
+# looks through articles. Adds articles to new list based on if number of articles wiht dag is below TagQuota
+def balanceByTag(articles: list[dict], excluded: list[str] = [], TagQuota: int = 3) -> list[dict]:
     excluded = set(excluded)
     kept = [a for a in articles if not excluded.intersection(a.get("tags", []))]
 
@@ -49,7 +50,7 @@ def balanceByTag(articles: list[dict], excluded: list[str] = [], quota: int = 3)
     keep = []
     bucketsCounts: dict[str,int ] = {}
     for article in kept:
-        overflowedtags = [tag for tag in article.get("tags", []) if bucketsCounts.get(tag,0) > quota]
+        overflowedtags = [tag for tag in article.get("tags", []) if bucketsCounts.get(tag,0) > TagQuota]
         if len(overflowedtags) == len(article.get("tags", [])):
             continue
 
@@ -64,11 +65,9 @@ def balanceByTag(articles: list[dict], excluded: list[str] = [], quota: int = 3)
 
 
 
-def loadRecent(x: int | None = None) -> dict[str, list[dict]]:
+def loadArticles(x: int | None = None, ArticleLimitPerSource : int | None = None) -> dict[str, list[dict]]:
     # read the most recent daily files from each source's folder and return the
     # articles keyed by stream, so the sources stay separable (never merged).
-    # each stream uses its own x from STREAM_FOLDERS; passing x here overrides
-    # all of them, which keeps the old loadRecent(3) call style working.
     streams = {}
     for stream, (folder, streamX) in STREAM_FOLDERS.items():
         articles = []
@@ -76,6 +75,12 @@ def loadRecent(x: int | None = None) -> dict[str, list[dict]]:
             with open(path) as f:
                 articles.extend(json.load(f))
         streams[stream] = dedupBySource(articles)
+        if ArticleLimitPerSource != None and len(streams.get(stream)) > ArticleLimitPerSource:
+            print(len(streams.get(stream)))
+            streams[stream] = streams[stream][:ArticleLimitPerSource] # how to cut by tag here.
+            print(len(streams.get(stream)))
+            print(":")
+            continue
     return streams
 
 

@@ -44,13 +44,13 @@ def collectArticles(db: ssdb.SubstackDB, handles: list[str],timeCutoff, amountOf
         for article in articles:
             article["tags"] = tags
             massResponse.append(article)
-            if len(massResponse) >= amountOfArticles:
+            if amountOfArticles != None and len(massResponse) >= amountOfArticles:
                 return massResponse
 
     return massResponse
 
 
-def getArticles(tag: str | None = None, timeCutoff=oneDayAgo, amount: int = 300) -> list[dict]:
+def getArticles(tag: str | None = None, timeCutoff=oneDayAgo, amount: int = 1000) -> list[dict]:
     # tag=None pulls every creator; a tag pulls only creators carrying it.
     # each article is stamped with its creator's tags inside collectArticles.
     db = ssdb.SubstackDB()
@@ -106,7 +106,7 @@ def writeArticles(articles: list[dict], path: str) -> str:
     return path
 
 
-def main() -> None:
+def cli() -> None:
     parser = argparse.ArgumentParser(
         prog="getTraining",
         description="Populate the Substack creator database and pull articles from it.",
@@ -142,8 +142,8 @@ def main() -> None:
     articlesParser.add_argument(
         "-n", "--amount",
         type=int,
-        default=200,
-        help="Maximum number of articles to fetch (default: 20).",
+        default=1000,
+        help="Maximum number of articles to fetch (default: 1000).",
     )
     sub.add_parser(
         "count",
@@ -175,7 +175,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    cli()
 
 
 
