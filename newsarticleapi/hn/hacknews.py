@@ -1,8 +1,11 @@
 import feedparser
 import argparse
+import glob
 import json
 import os
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone
+
+from ..jsontools import COMBINED_ROOT, appendToStream, readStream
 
 
 
@@ -10,9 +13,23 @@ feedUrl = "https://news.ycombinator.com/rss"
 
 
 BASE_DIR = os.path.dirname(__file__)
-folderpath = os.path.join(BASE_DIR, "..", "..", "hnposts")
+COMBINED_FOLDER = os.path.join(COMBINED_ROOT, "hnposts")
 
 oneDayAgo = datetime.now(timezone.utc) - timedelta(days=1)
+
+
+class StreamCollector:
+    # reads this stream's combined/ parts back for collect.loadArticles, newest first
+
+    def recentFiles(self, folder: str, x: int | None = None) -> list[str]:
+        # the stream's part-NNNN.jsonl files, newest part first. x is unused now that
+        # parts aren't dated; kept so the signature matches the other collectors
+        paths = glob.glob(os.path.join(folder, "part-*.jsonl"))
+        return sorted(paths, reverse=True)
+
+    def loadRecent(self, folder: str, days: int | None = None) -> list[dict]:
+        # newest-appended first; only the last `days` days by article date (undated kept)
+        return readStream(self.recentFiles(folder), days)
 
 
 # cutoff, when given, keeps only entries published strictly after it (default: last day).
@@ -50,6 +67,11 @@ def main(cutoff: datetime | None = oneDayAgo) -> list[dict]:
     return jsonResponse
 
 
+def saveArticles(articles: list[dict]) -> int:
+    # merge into combined/hnposts/part-NNNN.jsonl (dedup by link, 2000 per part)
+    return appendToStream(articles, COMBINED_FOLDER)
+
+
 def cli():
     parser = argparse.ArgumentParser(description="Scrape the Hacker News RSS feed into JSON.")
     parser.add_argument("--run", action="store_true", help="Run the scraper.")
@@ -68,13 +90,8 @@ def cli():
         if args.debug:
             print(json.dumps(jsonResponse, indent=2))
         if args.run:
-            os.makedirs(folderpath, exist_ok=True)
-            writePath = os.path.normpath(
-                os.path.join(folderpath, str(date.today()) + "-hn.json")
-            )
-            with open(writePath, "w") as f:
-                json.dump(jsonResponse, f, ensure_ascii=False, indent=2)
-
+            added = saveArticles(jsonResponse)
+            print(f"appended {added} of {len(jsonResponse)} article(s) to {COMBINED_FOLDER}")
             return jsonResponse
 
     else:

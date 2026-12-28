@@ -21,6 +21,14 @@ class SubstackDB:
         tag    TEXT NOT NULL,
         PRIMARY KEY (handle, tag)
     );
+
+    -- link host -> creator handle, recorded during each articles run, so a saved
+    -- article on a custom domain (www.slowboring.com) can be traced to its creator.
+    -- kept across rebuildCreators; rows for removed creators just drop out of the join.
+    CREATE TABLE IF NOT EXISTS domains (
+        host   TEXT PRIMARY KEY,
+        handle TEXT NOT NULL
+    );
     """
 
     def __init__(self, dbPath: str = DEFAULT_DB_PATH):
@@ -51,6 +59,23 @@ class SubstackDB:
             for tag in (tags or []):
                 self.conn.execute("INSERT OR IGNORE INTO tags(handle, tag) VALUES (?, ?)", (handle, tag))
         return url
+
+    def rebuildCreators(self, creators: list[tuple[str, list[str], str, int]]) -> None:
+        # replace every creator with this list of (handle, tags, url, rating) in ONE
+        # transaction: if anything fails, sqlite rolls back and the old DB is untouched.
+        # same upsert as insertCreator, so a handle seen in several categories keeps
+        # its best (lowest) rating and collects every tag.
+        with self.conn:
+            self.conn.execute("DELETE FROM tags")
+            self.conn.execute("DELETE FROM urls")
+            for handle, tags, url, rating in creators:
+                self.conn.execute(
+                    "INSERT INTO urls(handle, url, rating) VALUES (?, ?, ?) "
+                    "ON CONFLICT(handle) DO UPDATE SET rating = MIN(excluded.rating, urls.rating)",
+                    (handle, url, rating),
+                )
+                for tag in tags:
+                    self.conn.execute("INSERT OR IGNORE INTO tags(handle, tag) VALUES (?, ?)", (handle, tag))
 
     def insertTag(self, handle: str, tag: str) -> None:
         with self.conn:
@@ -95,6 +120,26 @@ class SubstackDB:
             (tag,),
         ).fetchall()
         return [r[0] for r in rows]
+
+    def recordDomains(self, handle: str, hosts) -> None:
+        with self.conn:
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO domains(host, handle) VALUES (?, ?)",
+                [(host, handle) for host in hosts if host],
+            )
+
+    def getHostRatings(self) -> dict[str, int]:
+        # handle.substack.com covers files saved before the domains table existed;
+        # the domains join adds custom hosts. only creators still in urls get a rating.
+        ratings = {
+            f"{handle}.substack.com": rating
+            for handle, rating in self.conn.execute("SELECT handle, rating FROM urls")
+        }
+        rows = self.conn.execute(
+            "SELECT d.host, u.rating FROM domains d JOIN urls u ON u.handle = d.handle"
+        )
+        ratings.update({host: rating for host, rating in rows})
+        return ratings
 
     def countHandles(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0]

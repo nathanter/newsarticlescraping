@@ -1,18 +1,23 @@
 import argparse
 import datetime
+import glob
 import json
+import math
 import os
+from urllib.parse import urlparse
 
+from .. import jsontools
 from . import scraper
 from . import substack
 from .databse import datasetup
 from .databse import ssdb
 
 
-# anchor the output folder to the project root (../../ from newsarticleapi/substack) so the
-# write lands in the same place no matter which cwd the tool is launched from
+# articles are merged into combined/substacks/part-NNNN.jsonl (anchored to the
+# project root inside jsontools, so it works from any cwd)
 BASE_DIR = os.path.dirname(__file__)
-folderpath = os.path.join(BASE_DIR, "..", "..", "substacks")
+COMBINED_FOLDER = os.path.join(jsontools.COMBINED_ROOT, "substacks")
+DEFAULTARTICLECAP = 5000
 
 # hand-curated creators live alongside the db, one per line: "handle: Tag1, Tag2"
 CREATOR_RECS_PATH = os.path.join(BASE_DIR, "databse", "creatorRecs")
@@ -20,7 +25,7 @@ oneDayAgo = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(da
 
 
 
-def collectArticles(db: ssdb.SubstackDB, handles: list[str],timeCutoff, amountOfArticles : int = 20) -> list[dict]:
+def collectArticles(db: ssdb.SubstackDB, handles: list[str],timeCutoff, amountOfArticles : int = DEFAULTARTICLECAP) -> list[dict]:
 
     # only keep posts from the last 7 days; getFullResponseFromSubStack skips
     # anything published before this cutoff
@@ -41,6 +46,10 @@ def collectArticles(db: ssdb.SubstackDB, handles: list[str],timeCutoff, amountOf
             # transient (block/timeout/empty) — keep the creator, skip this run
             continue
 
+        # remember which host this creator's links use, so StreamCollector can
+        # trace saved articles (incl. custom domains) back to the creator's rating
+        db.recordDomains(handle, {urlparse(a.get("source", "")).netloc for a in articles})
+
         for article in articles:
             article["tags"] = tags
             massResponse.append(article)
@@ -50,7 +59,7 @@ def collectArticles(db: ssdb.SubstackDB, handles: list[str],timeCutoff, amountOf
     return massResponse
 
 
-def getArticles(tag: str | None = None, timeCutoff=oneDayAgo, amount: int = 1000) -> list[dict]:
+def getArticles(tag: str | None = None, timeCutoff=oneDayAgo, amount: int = DEFAULTARTICLECAP) -> list[dict]:
     # tag=None pulls every creator; a tag pulls only creators carrying it.
     # each article is stamped with its creator's tags inside collectArticles.
     db = ssdb.SubstackDB()
@@ -66,6 +75,33 @@ def getArticles(tag: str | None = None, timeCutoff=oneDayAgo, amount: int = 1000
         db.close()
 
 
+class StreamCollector:
+    # reads combined/substacks parts back for collect.loadArticles, best-rated creator first
+
+    def __init__(self, dbPath: str = ssdb.DEFAULT_DB_PATH):
+        self.dbPath = dbPath
+
+    def recentFiles(self, folder: str, x: int | None = None) -> list[str]:
+        # the stream's part-NNNN.jsonl files, newest part first. x is unused now that
+        # parts aren't dated; kept so the signature matches the other collectors
+        paths = glob.glob(os.path.join(folder, "part-*.jsonl"))
+        return sorted(paths, reverse=True)
+
+    def loadRecent(self, folder: str, days: int | None = None) -> list[dict]:
+        # newest-appended first; only the last `days` days by article date (undated kept)
+        articles = jsontools.readStream(self.recentFiles(folder), days)
+
+        db = ssdb.SubstackDB(self.dbPath)
+        try:
+            hostRatings = db.getHostRatings()
+        finally:
+            db.close()
+
+        # lower rating = better; unmatched hosts go last. sorted() is stable, so equal
+        # ratings keep newest-appended-first order and dedupBySource keeps the newest copy
+        return sorted(articles, key=lambda a: hostRatings.get(urlparse(a.get("source", "")).netloc, math.inf))
+
+
 def countHandles() -> int:
     db = ssdb.SubstackDB()
     try:
@@ -75,35 +111,48 @@ def countHandles() -> int:
 
 
 def dbsetup() -> None:
-    # use the scraper to add creators, each tagged with its explore category
+    # rebuild the creator list from scratch so ratings stay current and creators
+    # who left the leaderboards drop out. everything is scraped into memory first:
+    # a request error (no wifi, API down) raises before the DB is touched.
+    creators = []
+
+    # hand-curated creators from creatorRecs, rating 0 = always read first
+    if os.path.exists(CREATOR_RECS_PATH):
+        with open(CREATOR_RECS_PATH) as f:
+            for line in f:
+                parsed = datasetup.parseLine(line)
+                if parsed is not None:
+                    name, tags = parsed
+                    creators.append((name, tags, substack.setupURL(name), 0))
+        print(f"loaded {len(creators)} creator(s) from creatorRecs")
+    else:
+        print(f"no creatorRecs file at {CREATOR_RECS_PATH}, skipping manual load")
+
+    cats = scraper.list_all_categories()
+    for categoryName, categoryId in cats.items():
+        for handle, page in scraper.getUsersinCategory(categoryId):
+            creators.append((handle, [categoryName], substack.setupURL(handle), page))
+        print(f"progress: {len(creators)} entries after {categoryName}")
+
     db = ssdb.SubstackDB()
     try:
-        # first pull in the hand-curated creators from creatorRecs, if present
-        if os.path.exists(CREATOR_RECS_PATH):
-            loaded = datasetup.loadCreators(db, CREATOR_RECS_PATH)
-            print(f"loaded {loaded} creator(s) from creatorRecs")
-        else:
-            print(f"no creatorRecs file at {CREATOR_RECS_PATH}, skipping manual load")
-
-        cats = scraper.list_all_categories()
-        progress = 0
-        for categoryName, categoryId in cats.items():
-            for handle, page in scraper.getUsersinCategory(categoryId):
-                progress += 1
-                print(f"progress: {progress}")
-
-                rating = page
-                db.insertCreator(handle, [categoryName], substack.setupURL(handle), rating=rating)
+        before = db.countHandles()
+        # a scrape that came back far smaller than what we have is more likely a
+        # partial/blocked API response than a real change, so keep the old DB
+        if len(creators) < before * 0.5:
+            raise RuntimeError(
+                f"setup scraped only {len(creators)} entries vs {before} creators in the DB; keeping the old DB"
+            )
+        db.rebuildCreators(creators)
+        print(f"rebuilt creator DB: {before} -> {db.countHandles()} creators")
     finally:
         db.close()
 
 
-def writeArticles(articles: list[dict], path: str) -> str:
-    os.makedirs(folderpath, exist_ok=True)
-    path = os.path.normpath(os.path.join(folderpath, str(datetime.date.today()) + "-" + path))
-    with open(path, "w") as f:
-        json.dump(articles, f, ensure_ascii=False, indent=2)
-    return path
+def writeArticles(articles: list[dict]) -> int:
+    # merge into combined/substacks/part-NNNN.jsonl (dedup by link, 2000 per part);
+    # returns how many were new
+    return jsontools.appendToStream(articles, COMBINED_FOLDER)
 
 
 def cli() -> None:
@@ -121,16 +170,11 @@ def cli() -> None:
 
     articlesParser = sub.add_parser(
         "articles",
-        help="Fetch articles from the db's creators and write them to a JSON file.",
+        help="Fetch articles from the db's creators and append them to combined/substacks.",
     )
     articlesParser.add_argument(
         "-t", "--tag",
         help="Only fetch creators with this tag (default: all creators).",
-    )
-    articlesParser.add_argument(
-        "-o", "--out",
-        default="articles.json",
-        help="Output JSON file path (default: articles.json).",
     )
     articlesParser.add_argument(
         "-d", "--days",
@@ -142,7 +186,7 @@ def cli() -> None:
     articlesParser.add_argument(
         "-n", "--amount",
         type=int,
-        default=1000,
+        default=DEFAULTARTICLECAP,
         help="Maximum number of articles to fetch (default: 1000).",
     )
     sub.add_parser(
@@ -163,9 +207,8 @@ def cli() -> None:
     elif args.command == "articles":
         cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=args.days)
         articles = getArticles(args.tag, cutoff, args.amount)
-        out = writeArticles(articles, args.out)
-        
-        print(f"Wrote {len(articles)} article(s) to {out}")
+        added = writeArticles(articles)
+        print(f"appended {added} of {len(articles)} article(s) to {COMBINED_FOLDER}")
         return articles
     elif args.command == "count":
         print(countHandles())

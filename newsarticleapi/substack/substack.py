@@ -3,7 +3,14 @@ import feedparser
 from bs4 import BeautifulSoup
 import json
 import datetime
+import socket
 from time import sleep
+
+
+# feedparser exposes no timeout option, so it inherits this process-wide default.
+# Without it a feed that accepts the connection but never returns a response
+# blocks the whole run forever, with no exception for the retry loop below to catch.
+socket.setdefaulttimeout(15)
 
 
 HEADERS = {
@@ -24,10 +31,19 @@ def setupURL(contentCreatorName: str) -> str:
     return(f"https://{contentCreatorName}.substack.com/feed")
 
 
+# urllib only wraps connect-phase errors in URLError (which feedparser turns into
+# 
+def parseFeed(feedUrl: str):
+    try:
+        return feedparser.parse(feedUrl, agent=HEADERS["User-Agent"])
+    except OSError as e:
+        return feedparser.util.FeedParserDict(bozo=True, bozo_exception=e, entries=[])
+
+
 # Takes in a list of one stubstack url. Gets the feed response. 
 def getFullResponseFromSubStack(feedUrl: str, date=None) -> list[dict]:
     jsonResponse = []
-    rss = feedparser.parse(feedUrl,agent= HEADERS["User-Agent"])
+    rss = parseFeed(feedUrl)
 
     # Retry transient failures a few times before giving up.
     # retries on timeouts /overloading the rss or redirest that just itermittently fail.
@@ -35,7 +51,7 @@ def getFullResponseFromSubStack(feedUrl: str, date=None) -> list[dict]:
     attempts = 0
     while (rss.get("status") == 429 or rss.bozo) and rss.get("status") not in (404, 410) and attempts < 3:
         sleep(2)
-        rss = feedparser.parse(feedUrl,agent= HEADERS["User-Agent"])
+        rss = parseFeed(feedUrl)
         attempts += 1
 
     # 404/410 means the publication no longer exists at this URL. check this
@@ -96,7 +112,7 @@ def getFullResponseFromSubStack(feedUrl: str, date=None) -> list[dict]:
     # return the collected articles; callers serialize at the API boundary
     return jsonResponse
 
-    
+        
 
         
 
