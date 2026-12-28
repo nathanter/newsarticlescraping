@@ -21,7 +21,7 @@ def article(source: str, text: str = "body", date: str = "") -> dict:
 def makeDb(path) -> str:
     # good (0) and okay (2) on substack.com, custom (1) on its own domain
     db = ssdb.SubstackDB(str(path))
-    db.rebuildCreators([
+    db.refreshCreators([
         ("good", ["Tech"], "https://good.substack.com/feed", 0),
         ("custom", ["Tech"], "https://custom.substack.com/feed", 1),
         ("okay", ["Tech"], "https://okay.substack.com/feed", 2),

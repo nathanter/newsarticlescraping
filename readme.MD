@@ -20,7 +20,7 @@ flowchart TD
         direction LR
         s1["<b>dbsetup()</b><br/>gather creators from creatorRecs<br/>and every Substack category"]
         s2["<b>scraper.getUsersinCategory()</b><br/>top creators in one category"]
-        s3["<b>SubstackDB.rebuildCreators()</b><br/>replace the DB with the new list"]
+        s3["<b>SubstackDB.refreshCreators()</b><br/>re-rate creators from the new list,<br/>keep dropped ones at rating 5"]
         s1 --> s2 --> s3
     end
 

@@ -7,6 +7,11 @@ from ..substack import setupURL
 DEFAULT_DB_PATH = os.path.join(os.path.dirname(__file__), "substack.db")
 DEFAULT_PRIORITY_PATH = os.path.join(os.path.dirname(__file__), "priority.txt")
 
+# rating for a creator who was on an earlier leaderboard but not the latest one.
+# setup keeps them instead of deleting them, so their saved articles still rank on
+# export: below every current creator (0-3), above articles with no known creator.
+STALE_RATING = 5
+
 
 class SubstackDB:
     SCHEMA = """
@@ -24,7 +29,7 @@ class SubstackDB:
 
     -- link host -> creator handle, recorded during each articles run, so a saved
     -- article on a custom domain (www.slowboring.com) can be traced to its creator.
-    -- kept across rebuildCreators; rows for removed creators just drop out of the join.
+    -- kept across refreshCreators; rows for deleted (404) creators just drop out of the join.
     CREATE TABLE IF NOT EXISTS domains (
         host   TEXT PRIMARY KEY,
         handle TEXT NOT NULL
@@ -60,18 +65,23 @@ class SubstackDB:
                 self.conn.execute("INSERT OR IGNORE INTO tags(handle, tag) VALUES (?, ?)", (handle, tag))
         return url
 
-    def rebuildCreators(self, creators: list[tuple[str, list[str], str, int]]) -> None:
-        # replace every creator with this list of (handle, tags, url, rating) in ONE
+    def refreshCreators(self, creators: list[tuple[str, list[str], str, int]]) -> None:
+        # refresh the creators from a new scrape of (handle, tags, url, rating) in ONE
         # transaction: if anything fails, sqlite rolls back and the old DB is untouched.
-        # same upsert as insertCreator, so a handle seen in several categories keeps
-        # its best (lowest) rating and collects every tag.
+        # nobody is deleted. every creator first drops to STALE_RATING, then each one in
+        # the scrape gets its fresh rating back; the upsert keeps the lowest, so a handle
+        # seen in several categories keeps its best. creators missing from the scrape
+        # stay at STALE_RATING with their last tags. a re-seen creator's tags are cleared
+        # first, so a category it left (or one substack renamed) doesn't linger.
+        seen = {handle for handle, _, _, _ in creators}
         with self.conn:
-            self.conn.execute("DELETE FROM tags")
-            self.conn.execute("DELETE FROM urls")
+            self.conn.execute("UPDATE urls SET rating = ?", (STALE_RATING,))
+            self.conn.executemany("DELETE FROM tags WHERE handle = ?", [(h,) for h in seen])
             for handle, tags, url, rating in creators:
                 self.conn.execute(
                     "INSERT INTO urls(handle, url, rating) VALUES (?, ?, ?) "
-                    "ON CONFLICT(handle) DO UPDATE SET rating = MIN(excluded.rating, urls.rating)",
+                    "ON CONFLICT(handle) DO UPDATE SET url = excluded.url, "
+                    "rating = MIN(excluded.rating, urls.rating)",
                     (handle, url, rating),
                 )
                 for tag in tags:
@@ -143,6 +153,29 @@ class SubstackDB:
 
     def countHandles(self) -> int:
         return self.conn.execute("SELECT COUNT(*) FROM urls").fetchone()[0]
+
+    def countCurrentHandles(self) -> int:
+        # creators on the latest leaderboards or in creatorRecs (not STALE_RATING)
+        return self.conn.execute("SELECT COUNT(*) FROM urls WHERE rating < ?", (STALE_RATING,)).fetchone()[0]
+
+    def restoreCreator(self, handle: str, tags: list[str], url: str) -> bool:
+        # used only by the one-time jsontools.restoreOldHandles: add a creator lost to an
+        # old wipe at STALE_RATING. a creator already here is left untouched. True if added.
+        with self.conn:
+            added = self.conn.execute(
+                "INSERT OR IGNORE INTO urls(handle, url, rating) VALUES (?, ?, ?)",
+                (handle, url, STALE_RATING),
+            ).rowcount == 1
+            if added:
+                self.conn.executemany(
+                    "INSERT OR IGNORE INTO tags(handle, tag) VALUES (?, ?)", [(handle, t) for t in tags]
+                )
+        return added
+
+    def mapDomain(self, host: str, handle: str) -> None:
+        # like recordDomains, but never replaces a mapping an articles run already made
+        with self.conn:
+            self.conn.execute("INSERT OR IGNORE INTO domains(host, handle) VALUES (?, ?)", (host, handle))
 
     def close(self) -> None:
         self.conn.close()

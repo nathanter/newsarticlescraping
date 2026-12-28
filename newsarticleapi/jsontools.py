@@ -2,6 +2,9 @@ import datetime
 import glob
 import json
 import os
+import re
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlparse
 
 
 # the streams' saved data: combined/<stream>/part-NNNN.jsonl, one article per line,
@@ -151,6 +154,92 @@ def combineAll(entriesPerFile: int = ENTRIESPERFILE) -> dict[str, list[str]]:
         name: combineFolder(os.path.join(PROJECT_ROOT, name), os.path.join(COMBINED_ROOT, name), entriesPerFile)
         for name in STREAM_NAMES
     }
+
+
+# ---------------------------------------------------------------------------------
+# ONE-TIME MIGRATION (2026-12-28). Not part of any scrape and not called by ./run.
+# Before this date every substack setup wiped the creator DB, so creators who fell off
+# the leaderboards lost their rating and their saved articles sorted last on export.
+# setup now keeps such creators at ssdb.STALE_RATING; this puts back the ones that were
+# already lost, using the links saved in combined/substacks/. Safe to re-run: it only
+# adds creators and host mappings that are missing and never changes existing ones.
+# Back up newsarticleapi/substack/databse/substack.db before running it.
+#   python -c "from newsarticleapi.jsontools import restoreOldHandles; restoreOldHandles()"
+# ---------------------------------------------------------------------------------
+
+SUBSTACK_SUFFIX = ".substack.com"
+
+
+def bareHost(host: str) -> str:
+    return host[4:] if host.startswith("www.") else host
+
+
+def findSubstackHandle(host: str, userAgent: str) -> str | None:
+    # one-time helper for restoreOldHandles. a custom-domain substack embeds its own
+    # "subdomain" in its homepage; a candidate only counts if <handle>.substack.com
+    # redirects back to this host, so a recommended publication's handle can't match.
+    import requests
+    headers = {"User-Agent": userAgent}
+    try:
+        page = requests.get(f"https://{host}/", headers=headers, timeout=20).text
+    except requests.RequestException:
+        return None
+    candidates = dict.fromkeys(re.findall(r'\\?"subdomain\\?":\\?"([a-z0-9-]+)', page))
+    for handle in list(candidates)[:5]:
+        try:
+            r = requests.get(f"https://{handle}{SUBSTACK_SUFFIX}/", headers=headers, timeout=20, allow_redirects=False)
+        except requests.RequestException:
+            continue
+        if bareHost(urlparse(r.headers.get("Location", "")).netloc) == bareHost(host):
+            return handle
+    return None
+
+
+def restoreOldHandles(folder: str = os.path.join(COMBINED_ROOT, "substacks"), dbPath: str | None = None) -> dict[str, int]:
+    # one-time migration, see the block comment above. imported here rather than at the
+    # top: the scrapers import this module, so a top-level package import would be a cycle
+    from .substack import scraper
+    from .substack.databse import ssdb
+    from .substack.substack import setupURL
+
+    # every host in the saved articles, with the tags its articles were saved with
+    # (each article carries its creator's full tag list from when it was scraped)
+    tagsByHost: dict[str, set[str]] = {}
+    for article in readStream(partPaths(folder)):
+        host = urlparse(article.get("source", "")).netloc
+        if host:
+            tagsByHost.setdefault(host, set()).update(article.get("tags", []))
+
+    db = ssdb.SubstackDB(dbPath or ssdb.DEFAULT_DB_PATH)
+    try:
+        rated = db.getHostRatings()
+        unrated = [h for h in tagsByHost if h not in rated]
+        counts = dict.fromkeys(["restored", "customRestored", "customMapped", "customUnresolved"], 0)
+
+        # <handle>.substack.com links name the handle directly
+        for host in unrated:
+            if host.endswith(SUBSTACK_SUFFIX):
+                handle = host[:-len(SUBSTACK_SUFFIX)]
+                counts["restored"] += db.restoreCreator(handle, sorted(tagsByHost[host]), setupURL(handle))
+
+        # custom domains need a lookup to find the handle (a few parallel requests)
+        custom = [h for h in unrated if not h.endswith(SUBSTACK_SUFFIX)]
+        with ThreadPoolExecutor(6) as pool:
+            handles = list(pool.map(lambda h: findSubstackHandle(h, scraper.HEADERS["User-Agent"]), custom))
+        for host, handle in zip(custom, handles):
+            if handle is None:
+                counts["customUnresolved"] += 1   # stays unrated, sorts last on export
+                continue
+            if db.restoreCreator(handle, sorted(tagsByHost[host]), setupURL(handle)):
+                counts["customRestored"] += 1     # creator was lost: back at STALE_RATING
+            else:
+                counts["customMapped"] += 1       # creator still here: gets its current rating
+            db.mapDomain(host, handle)
+    finally:
+        db.close()
+
+    print(f"restoreOldHandles: {counts}")
+    return counts
 
 
 def cli() -> None:

@@ -111,8 +111,9 @@ def countHandles() -> int:
 
 
 def dbsetup() -> None:
-    # rebuild the creator list from scratch so ratings stay current and creators
-    # who left the leaderboards drop out. everything is scraped into memory first:
+    # refresh the creator list so ratings stay current and new creators come in.
+    # creators who left the leaderboards are kept at ssdb.STALE_RATING (see
+    # refreshCreators), never deleted. everything is scraped into memory first:
     # a request error (no wifi, API down) raises before the DB is touched.
     creators = []
 
@@ -137,14 +138,22 @@ def dbsetup() -> None:
     db = ssdb.SubstackDB()
     try:
         before = db.countHandles()
-        # a scrape that came back far smaller than what we have is more likely a
-        # partial/blocked API response than a real change, so keep the old DB
-        if len(creators) < before * 0.5:
+        # a scrape that came back far smaller than the current list is more likely a
+        # partial/blocked API response than a real change, so keep the old DB. compare
+        # against current creators only: stale ones pile up over time, and counting
+        # them would eventually make a normal scrape look too small. unique handles,
+        # since one creator can appear in several categories.
+        current = db.countCurrentHandles()
+        scraped = len({handle for handle, _, _, _ in creators})
+        if scraped < current * 0.5:
             raise RuntimeError(
-                f"setup scraped only {len(creators)} entries vs {before} creators in the DB; keeping the old DB"
+                f"setup scraped only {scraped} creators vs {current} current creators in the DB; keeping the old DB"
             )
-        db.rebuildCreators(creators)
-        print(f"rebuilt creator DB: {before} -> {db.countHandles()} creators")
+        db.refreshCreators(creators)
+        print(
+            f"refreshed creator DB: {before} -> {db.countHandles()} creators "
+            f"({db.countCurrentHandles()} current, rest kept at rating {ssdb.STALE_RATING})"
+        )
     finally:
         db.close()
 
