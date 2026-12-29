@@ -1,7 +1,6 @@
 
 import feedparser
 from bs4 import BeautifulSoup
-import json
 import datetime
 import socket
 from time import sleep
@@ -96,7 +95,9 @@ def getFullResponseFromSubStack(feedUrl: str, date=None) -> list[dict]:
 
         jsonEntry = {}
         jsonEntry["title"] = article.get("title", "")
-        jsonEntry["author"] = author
+        # each post's own author (a publication can have several writers); fall back
+        # to the newest post's author only when this post has none
+        jsonEntry["author"] = article.get("author") or author
         jsonEntry["source"] = article.link
         # ISO-8601 when present, else "" (the original default for undated posts)
         jsonEntry["date"] = publishedDate.isoformat() if publishedDate else ""

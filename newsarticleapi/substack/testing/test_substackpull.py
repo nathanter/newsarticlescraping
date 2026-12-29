@@ -1,6 +1,5 @@
 from newsarticleapi.substack.substack import getFullResponseFromSubStack
 from newsarticleapi.substack.substack import setupURL
-import json
 
 def test_getRss():
     l = "natinyarn"

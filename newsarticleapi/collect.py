@@ -1,7 +1,6 @@
 import glob
 import math
 import os
-import sys
 
 from .hn import hacknews
 from .substack import getTraining
@@ -101,6 +100,16 @@ def interleaveByTag(articles: list[dict]) -> list[dict]:
     return interleaved
 
 
+# balance and order articles so that cutting to limit afterwards trims every tag
+# evenly. each tag gets its share of the limit plus headroom. doesn't cut itself.
+def balanceForLimit(articles: list[dict], limit: int) -> list[dict]:
+    numTags = len({t for a in articles for t in a.get("tags", [])})
+    if not numTags:
+        return articles
+    quota = math.ceil(limit / numTags) + TAGHEADROOM
+    return interleaveByTag(balanceByTag(articles, TagQuota=quota))
+
+
 def loadArticles(x: int | None = None, ArticleLimitPerSource : int | None = None, balanceStreams: list[str] | None = None) -> dict[str, list[dict]]:
     # balanceStreams: stream names (e.g. ["substack"]) to balance by tag before
     # the limit is applied. streams not listed are just cut to the limit.
@@ -116,12 +125,7 @@ def loadArticles(x: int | None = None, ArticleLimitPerSource : int | None = None
             continue
 
         if balanceStreams and stream in balanceStreams:
-            # balance first, then cut: each tag gets its share of the limit plus
-            # headroom, and interleaving makes the cut trim every tag evenly
-            numTags = len({t for a in streams[stream] for t in a.get("tags", [])})
-            if numTags:
-                quota = math.ceil(ArticleLimitPerSource / numTags) + TAGHEADROOM
-                streams[stream] = interleaveByTag(balanceByTag(streams[stream], TagQuota=quota))
+            streams[stream] = balanceForLimit(streams[stream], ArticleLimitPerSource)
 
         streams[stream] = streams[stream][:ArticleLimitPerSource]
     return streams

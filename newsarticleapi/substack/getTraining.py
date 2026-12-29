@@ -1,7 +1,6 @@
 import argparse
 import datetime
 import glob
-import json
 import math
 import os
 from urllib.parse import urlparse
